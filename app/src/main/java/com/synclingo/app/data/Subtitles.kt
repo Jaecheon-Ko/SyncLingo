@@ -159,68 +159,142 @@ object Subtitles {
         .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
 
     // ---------------- sentence building ----------------
+    // Sentences end at . ? ! whenever the text has punctuation. YouTube auto captions often have none;
+    // then we split at speech pauses (and the user can restore punctuation with an AI, see applyPunctuation).
 
-    fun buildSentences(track: Track): List<Sentence> {
-        val raw = if (track.wordLevel) fromWords(track) else fromCues(track)
+    private val ABBREVIATIONS = setOf("mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "vs.", "e.g.", "i.e.", "jr.", "sr.", "u.s.", "u.k.", "no.")
+
+    fun endsSentence(token: String): Boolean =
+        SENTENCE_END.containsMatchIn(token) && token.lowercase().trimEnd('"', '\'', '”', '’', ')') !in ABBREVIATIONS
+
+    /** True when most sentences end with real sentence punctuation. */
+    fun isPunctuated(sentences: List<Sentence>): Boolean =
+        sentences.isNotEmpty() && sentences.count { endsSentence(it.text) } * 10 >= sentences.size * 6
+
+    fun buildSentences(track: Track, punctuated: String? = null): List<Sentence> {
+        var words: List<Word> =
+            if (track.wordLevel) track.cues.flatMap { it.words }.sortedBy { it.startMs }
+            else interpolate(track.cues)
+        if (punctuated != null) words = applyPunctuation(words, punctuated).first
+        val ends = words.count { endsSentence(it.text) }
+        val hasPunct = words.isNotEmpty() && ends * 60 >= words.size
+        val raw = when {
+            hasPunct -> splitByPunctuation(words)
+            track.wordLevel -> mergeFragments(splitByPauses(words))
+            else -> track.cues.map { c -> Sentence(0, c.startMs, c.endMs, c.text, interpolate(listOf(c))) }
+        }
         return raw.mapIndexed { i, s -> s.copy(index = i) }
     }
 
-    private fun fromWords(track: Track): List<Sentence> {
-        val words = track.cues.flatMap { it.words }.sortedBy { it.startMs }
+    private fun sentenceOf(cur: List<Word>, nextStart: Long?): Sentence {
+        val lastStart = cur.last().startMs
+        val end = if (nextStart != null && nextStart - lastStart < 3000) nextStart else lastStart + 900
+        return Sentence(0, cur.first().startMs, end, cur.joinToString(" ") { it.text }, cur.toList())
+    }
+
+    private fun splitByPunctuation(words: List<Word>): List<Sentence> {
         val out = ArrayList<Sentence>()
         var cur = ArrayList<Word>()
-        fun flush(nextStart: Long?) {
-            if (cur.isEmpty()) return
-            val lastStart = cur.last().startMs
-            val end = if (nextStart != null && nextStart - lastStart < 2500) nextStart else lastStart + 900
-            out.add(Sentence(0, cur.first().startMs, end, cur.joinToString(" ") { it.text }, cur.toList()))
-            cur = ArrayList()
-        }
         for (i in words.indices) {
             val w = words[i]
             cur.add(w)
             val next = words.getOrNull(i + 1)
             val gap = if (next != null) next.startMs - w.startMs else Long.MAX_VALUE
-            val endsSentence = SENTENCE_END.containsMatchIn(w.text)
-            val breakHere = endsSentence ||
-                (gap > 1500 && cur.size >= 3) ||
-                (cur.size >= 14 && w.text.endsWith(",")) ||
-                cur.size >= 22
-            if (breakHere) flush(next?.startMs)
+            val safety =
+                (cur.size >= 30 && gap >= 1000) ||                                  // long run without punctuation
+                (cur.size >= 45 && (w.text.endsWith(",") || w.text.endsWith(";") || w.text.endsWith(":"))) ||
+                cur.size >= 70 ||
+                (gap > 4000 && cur.size >= 3)
+            if (endsSentence(w.text) || safety || next == null) {
+                out.add(sentenceOf(cur, next?.startMs))
+                cur = ArrayList()
+            }
         }
-        flush(null)
         return out
     }
 
-    private fun fromCues(track: Track): List<Sentence> {
-        val cues = track.cues
-        if (cues.isEmpty()) return emptyList()
-        val punctuated = cues.count { SENTENCE_END.containsMatchIn(it.text) }
-        val merge = punctuated * 4 >= cues.size // only merge when the file actually uses punctuation
+    private fun splitByPauses(words: List<Word>): List<Sentence> {
         val out = ArrayList<Sentence>()
-        var group = ArrayList<Cue>()
-        fun flush() {
-            if (group.isEmpty()) return
-            val start = group.first().startMs
-            val end = group.last().endMs
-            val text = group.joinToString(" ") { it.text }
-            out.add(Sentence(0, start, end, text, interpolate(group)))
-            group = ArrayList()
+        var cur = ArrayList<Word>()
+        for (i in words.indices) {
+            val w = words[i]
+            cur.add(w)
+            val next = words.getOrNull(i + 1)
+            val gap = if (next != null) next.startMs - w.startMs else Long.MAX_VALUE
+            if (next == null || (gap >= 1200 && cur.size >= 4) || (gap >= 800 && cur.size >= 8)) {
+                out.add(sentenceOf(cur, next?.startMs))
+                cur = ArrayList()
+            } else if (cur.size >= 25) {
+                // too long: split at the biggest pause, keeping both parts reasonably sized
+                var best = 9
+                var bestGap = -1L
+                for (k in 9..cur.size - 4) {
+                    val g = cur[k + 1].startMs - cur[k].startMs
+                    if (g > bestGap) { bestGap = g; best = k }
+                }
+                val head = cur.subList(0, best + 1).toList()
+                val tail = cur.subList(best + 1, cur.size).toList()
+                out.add(sentenceOf(head, tail.first().startMs))
+                cur = ArrayList(tail)
+            }
         }
-        for (i in cues.indices) {
-            val c = cues[i]
-            group.add(c)
-            val next = cues.getOrNull(i + 1)
-            val len = group.sumOf { it.text.length }
-            val breakHere = !merge || next == null ||
-                SENTENCE_END.containsMatchIn(c.text) ||
-                next.startMs - c.endMs > 2000 ||
-                len > 200 ||
-                next.text.startsWith("-") || next.text.startsWith("[") || next.text.startsWith("(")
-            if (breakHere) flush()
-        }
-        flush()
         return out
+    }
+
+    /** Glue 1–3 word fragments onto a neighbour so a sentence never ends with a dangling word or two. */
+    private fun mergeFragments(input: List<Sentence>): List<Sentence> {
+        val out = ArrayList<Sentence>()
+        for (s in input) {
+            val prev = out.lastOrNull()
+            if (prev != null && (s.words.size < 4 || prev.words.size < 4) && prev.words.size + s.words.size <= 32) {
+                val w = prev.words + s.words
+                out[out.size - 1] = Sentence(0, prev.startMs, s.endMs, w.joinToString(" ") { it.text }, w)
+            } else out.add(s)
+        }
+        return out
+    }
+
+    private fun norm(t: String) = t.lowercase().filter { it.isLetterOrDigit() }
+
+    /**
+     * Copies punctuation/capitalisation from an AI-punctuated transcript onto timed words.
+     * Returns the new words and the fraction of words that were matched.
+     */
+    fun applyPunctuation(words: List<Word>, text: String): Pair<List<Word>, Float> {
+        val tokens = ArrayList<String>()
+        for (t in text.split(SPACES)) {
+            if (t.isEmpty()) continue
+            if (norm(t).isEmpty()) { if (tokens.isNotEmpty()) tokens[tokens.size - 1] += t } else tokens.add(t)
+        }
+        val a = tokens.map { norm(it) }
+        val out = words.toMutableList()
+        var i = 0
+        var j = 0
+        var matched = 0
+        fun tail(t: String) = t.takeLastWhile { !it.isLetterOrDigit() }
+        while (i < words.size && j < tokens.size) {
+            val w = norm(words[i].text)
+            if (w.isEmpty()) { i++; continue }
+            if (w == a[j]) {
+                out[i] = words[i].copy(text = tokens[j]); matched++; i++; j++; continue
+            }
+            // look ahead for a resync point (AI added/removed a few words)
+            var k = 1
+            var done = false
+            while (k <= 6 && !done) {
+                if (j + k < a.size && a[j + k] == w) { j += k; done = true }
+                else if (i + k < words.size && norm(words[i + k].text) == a[j]) { i += k; done = true }
+                k++
+            }
+            if (!done) {
+                // substitution: keep the spoken word, borrow the punctuation
+                val p = tail(tokens[j])
+                out[i] = words[i].copy(text = words[i].text.trimEnd { !it.isLetterOrDigit() } + p)
+                i++; j++
+            }
+        }
+        val total = words.count { norm(it.text).isNotEmpty() }.coerceAtLeast(1)
+        return out to matched.toFloat() / total
     }
 
     /** Approximate per-word timing inside cues by character length. */

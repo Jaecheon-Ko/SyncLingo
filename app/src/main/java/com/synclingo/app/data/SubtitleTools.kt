@@ -109,6 +109,39 @@ object SubtitleTools {
         return count
     }
 
+    // ---------------- AI punctuation restore (auto captions have none) ----------------
+
+    fun punctPrompt(sentences: List<Sentence>): String =
+        "아래는 유튜브 자동 자막에서 뽑은 영어 원문이라 문장 부호가 없어.\n" +
+            "규칙: 단어는 하나도 바꾸거나 빼거나 더하지 말고, 마침표(.) 물음표(?) 느낌표(!) 쉼표(,)와 대문자만 넣어서 " +
+            "전체 글을 그대로 돌려줘. 문단 나누기나 설명은 하지 마.\n\n" +
+            sentences.flatMap { it.words }.joinToString(" ") { it.text }
+
+    /** Saves the AI-punctuated transcript. Returns the fraction of words matched (0 when unusable). */
+    fun savePunctuation(item: LibraryItem, sentences: List<Sentence>, pasted: String): Float {
+        val cleaned = pasted.lines().filterNot { it.trim().startsWith("```") }.joinToString(" ").trim()
+        if (cleaned.split(Regex("\\s+")).size < 10) return 0f
+        val words = sentences.flatMap { it.words }
+        var best = cleaned
+        var coverage = Subtitles.applyPunctuation(words, cleaned).second
+        // a "continue" reply from the AI: append it to what was saved before
+        val prev = File(item.dir, "punct.txt").takeIf { it.exists() }?.readText()
+        if (prev != null) {
+            val combined = "$prev $cleaned"
+            val c2 = Subtitles.applyPunctuation(words, combined).second
+            if (c2 > coverage + 0.02f) { best = combined; coverage = c2 }
+        }
+        if (coverage < 0.3f) return coverage
+        File(item.dir, "punct.txt").writeText(best)
+        Library.notifyChanged()
+        return coverage
+    }
+
+    fun clearPunctuation(item: LibraryItem) {
+        File(item.dir, "punct.txt").delete()
+        Library.notifyChanged()
+    }
+
     // ---------------- 3) export / share ----------------
 
     private fun exportFiles(ctx: Context, item: LibraryItem, sentences: List<Sentence>): List<File> {

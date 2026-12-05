@@ -82,7 +82,8 @@ private val FONT_SIZES = listOf(15, 18, 21, 24)
 
 private fun loadSentences(item: LibraryItem): List<Sentence> {
     val track = item.subtitle?.let { Subtitles.parse(it) } ?: return emptyList()
-    val sentences = Subtitles.buildSentences(track)
+    val punct = java.io.File(item.dir, "punct.txt").takeIf { it.exists() }?.readText()
+    val sentences = Subtitles.buildSentences(track, punct)
     val tr = item.translation?.let { Subtitles.parse(it) }
     return Subtitles.attachTranslation(sentences, tr)
 }
@@ -131,6 +132,8 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
     var busyProgress by remember { mutableFloatStateOf(-1f) }
     var showAi by remember { mutableStateOf(false) }
     var showExport by remember { mutableStateOf(false) }
+    var showPunct by remember { mutableStateOf(false) }
+    var hidePunctHint by rememberSaveable { mutableStateOf(false) }
     fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
     val list = sentences ?: emptyList()
     val hasKo = list.any { it.translation != null }
@@ -433,8 +436,26 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
         }
     }
 
+    val punctuated = Subtitles.isPunctuated(list)
     val transcript: @Composable (Modifier) -> Unit = { m ->
-        Box(m) {
+      Column(m) {
+        if (sentences != null && list.isNotEmpty() && !punctuated && !hidePunctHint) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Row(Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "자동 자막이라 마침표가 없어 말이 쉬는 곳에서 나눴어요. 마침표 기준으로 나누려면 → AI로 문장 부호 넣기",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f).combinedClickable(onClick = { showPunct = true }),
+                    )
+                    IconButton(onClick = { hidePunctHint = true }) { Icon(Icons.Default.Close, "닫기", Modifier.size(18.dp)) }
+                }
+            }
+        }
+        Box(Modifier.fillMaxWidth().weight(1f)) {
             when {
                 sentences == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 list.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -469,6 +490,7 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                 ) { Icon(Icons.Default.MyLocation, "현재 문장으로") }
             }
         }
+      }
     }
 
     // ---------------- layout ----------------
@@ -528,6 +550,18 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                                         toast(r); reload++
                                     }
                                 },
+                            )
+                            HorizontalDivider()
+                            Text(
+                                "문장 나누기", style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                            DropdownMenuItem(
+                                text = { Text("AI로 문장 부호 넣기 (마침표 기준)") },
+                                leadingIcon = { Icon(Icons.Default.FormatQuote, null) },
+                                enabled = list.isNotEmpty(),
+                                onClick = { subMenu = false; showPunct = true },
                             )
                             HorizontalDivider()
                             DropdownMenuItem(
@@ -657,6 +691,52 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                 }
             },
             confirmButton = { TextButton(onClick = { showAi = false }) { Text("닫기") } },
+        )
+    }
+
+    if (showPunct) {
+        val hasSaved = remember(reload) { java.io.File(item.dir, "punct.txt").exists() }
+        AlertDialog(
+            onDismissRequest = { showPunct = false },
+            title = { Text("AI로 문장 부호 넣기") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("유튜브 자동 자막에는 마침표가 없어서 문장이 어색하게 끊깁니다. AI가 마침표·물음표를 넣어주면 문장이 끝나는 곳에서 정확히 나뉩니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("① [복사]를 눌러 요청문과 영어 원문을 복사합니다.", style = MaterialTheme.typography.bodyMedium)
+                    Text("② ChatGPT·Claude·Gemini 앱에 붙여넣고 보냅니다.", style = MaterialTheme.typography.bodyMedium)
+                    Text("③ 답변 전체를 복사하고 돌아와 [붙여넣기]를 누릅니다.", style = MaterialTheme.typography.bodyMedium)
+                    Text("이미 AI 한국어 번역을 넣었다면, 문장이 새로 나뉜 뒤 번역을 다시 하면 더 정확하게 맞습니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            clipboard.setText(AnnotatedString(SubtitleTools.punctPrompt(list)))
+                            toast("복사했습니다. AI 앱에 붙여넣으세요")
+                        }) { Text("복사") }
+                        OutlinedButton(onClick = {
+                            val pasted = clipboard.getText()?.text.orEmpty()
+                            scope.launch {
+                                val cov = withContext(Dispatchers.IO) {
+                                    SubtitleTools.savePunctuation(Library.get(ctx, itemId) ?: item, list, pasted)
+                                }
+                                when {
+                                    cov < 0.3f -> toast("붙여넣은 내용이 원문과 맞지 않습니다. AI 답변 전체를 복사했는지 확인하세요.")
+                                    cov < 0.85f -> {
+                                        toast("원문의 ${(cov * 100).toInt()}%만 반영됐습니다. AI가 답을 끊었다면 \"계속\"을 요청해 이어서 붙여넣으세요.")
+                                        showPunct = false; hidePunctHint = true; reload++
+                                    }
+                                    else -> { toast("마침표 기준으로 문장을 다시 나눴습니다"); showPunct = false; reload++ }
+                                }
+                            }
+                        }) { Text("붙여넣기") }
+                    }
+                    if (hasSaved) {
+                        TextButton(onClick = {
+                            SubtitleTools.clearPunctuation(Library.get(ctx, itemId) ?: item)
+                            showPunct = false; reload++
+                        }) { Text("원래 자동 나누기로 되돌리기") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showPunct = false }) { Text("닫기") } },
         )
     }
 
