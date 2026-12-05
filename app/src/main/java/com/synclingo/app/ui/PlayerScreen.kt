@@ -66,7 +66,16 @@ enum class PlayMode(val label: String) {
     CONTINUOUS("연속 재생"),
     REPEAT("한 문장 반복"),
     PAUSE("문장마다 멈춤"),
+    INTERPRET("통역 연습"),
 }
+
+/** Gap length options for interpreter mode; 0 = automatic (proportional to the sentence length). */
+private val GAP_OPTIONS = listOf(0, 4, 5, 6, 7, 8, 10)
+
+private fun gapLabel(sec: Int) = if (sec == 0) "자동" else "${sec}초"
+
+/** Automatic gap: about as long as the sentence itself plus a second, kept within 4–10 s. */
+private fun autoGapMs(s: Sentence) = ((s.endMs - s.startMs) + 1000).coerceIn(4000, 10000)
 
 private val SPEEDS = listOf(0.5f, 0.6f, 0.75f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f)
 private val FONT_SIZES = listOf(15, 18, 21, 24)
@@ -144,12 +153,36 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
 
     LaunchedEffect(speed) { player.setPlaybackSpeed(speed) }
 
-    // Sync loop: position tracking + repeat / pause-per-sentence logic
+    // Interpreter mode: pause after each sentence, then resume automatically
+    val prefs = remember { ctx.getSharedPreferences("player", android.content.Context.MODE_PRIVATE) }
+    var gapSec by remember { mutableIntStateOf(prefs.getInt("gapSec", 0)) }
+    var gapMenu by remember { mutableStateOf(false) }
+    var gapIdx by remember { mutableIntStateOf(-1) }      // sentence just finished, waiting for interpretation
+    var gapEnd by remember { mutableLongStateOf(0L) }     // elapsedRealtime when playback resumes
+    var gapTotal by remember { mutableLongStateOf(1L) }
+    var gapNow by remember { mutableLongStateOf(0L) }
+    fun cancelGap() { gapIdx = -1; gapEnd = 0L }
+    fun resumeAfterGap() {
+        val next = gapIdx + 1
+        cancelGap()
+        if (next in list.indices) {
+            lockIdx = next
+            player.seekTo(list[next].startMs)
+            player.play()
+        }
+    }
+
+    // Sync loop: position tracking + repeat / pause-per-sentence / interpreter logic
     LaunchedEffect(player, list) {
         while (isActive) {
             val p = player.currentPosition
             pos = p
             playing = player.isPlaying
+            if (gapEnd > 0L) {
+                gapNow = android.os.SystemClock.elapsedRealtime()
+                if (player.isPlaying) cancelGap() // user resumed by other means
+                else if (gapNow >= gapEnd) resumeAfterGap()
+            }
             if (list.isNotEmpty() && player.isPlaying && mode != PlayMode.CONTINUOUS) {
                 var i = lockIdx
                 if (i !in list.indices) { i = Subtitles.indexAt(list, p).coerceAtLeast(0); lockIdx = i }
@@ -161,6 +194,15 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                 } else if (p >= s.endMs - 40) {
                     if (mode == PlayMode.REPEAT) {
                         player.seekTo(s.startMs)
+                    } else if (mode == PlayMode.INTERPRET) {
+                        player.pause()
+                        if (i + 1 < list.size) {
+                            val ms = if (gapSec == 0) autoGapMs(s) else gapSec * 1000L
+                            gapIdx = i
+                            gapTotal = ms
+                            gapNow = android.os.SystemClock.elapsedRealtime()
+                            gapEnd = gapNow + ms
+                        }
                     } else {
                         player.pause()
                         if (i + 1 < list.size) { lockIdx = i + 1; player.seekTo(list[i + 1].startMs) }
@@ -175,6 +217,7 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
 
     fun playSentence(i: Int) {
         if (i !in list.indices) return
+        cancelGap()
         lockIdx = i
         player.seekTo(list[i].startMs)
         player.play()
@@ -195,6 +238,7 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
     // ---------------- building blocks ----------------
 
     val videoView: @Composable (Modifier) -> Unit = { m ->
+      Box(m.aspectRatio(16f / 9f)) {
         AndroidView(
             factory = { c ->
                 PlayerView(c).apply {
@@ -215,12 +259,41 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                 }
             },
             onRelease = { it.player = null },
-            modifier = m.aspectRatio(16f / 9f).background(Color.Black),
+            modifier = Modifier.fillMaxSize().background(Color.Black),
         )
+        if (gapEnd > 0L) {
+            val left = (gapEnd - gapNow).coerceAtLeast(0L)
+            Column(
+                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)).padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text("통역하세요", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 6.dp)) {
+                    CircularProgressIndicator(
+                        progress = { left.toFloat() / gapTotal },
+                        modifier = Modifier.size(64.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                        strokeWidth = 5.dp,
+                    )
+                    Text("${(left + 999) / 1000}", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { cancelGap() }) { Text("멈춤") }
+                    Button(onClick = { resumeAfterGap() }) { Text("바로 다음") }
+                }
+            }
+        }
+      }
     }
 
     val playPause = {
-        if (player.isPlaying) player.pause() else {
+        val atEnd = curIdx in list.indices && curIdx + 1 < list.size && pos >= list[curIdx].endMs - 300
+        if (gapEnd > 0L) resumeAfterGap()
+        else if (player.isPlaying) player.pause()
+        else if (atEnd && mode == PlayMode.INTERPRET) playSentence(curIdx + 1)
+        else {
             lockIdx = curIdx
             player.play()
         }
@@ -279,6 +352,7 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                                 PlayMode.CONTINUOUS -> Icons.Default.PlaylistPlay
                                 PlayMode.REPEAT -> Icons.Default.RepeatOne
                                 PlayMode.PAUSE -> Icons.Default.PauseCircleOutline
+                                PlayMode.INTERPRET -> Icons.Default.RecordVoiceOver
                             }, null, Modifier.size(18.dp)
                         )
                     },
@@ -286,8 +360,29 @@ fun PlayerScreen(itemId: String, onBack: () -> Unit) {
                 DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
                     PlayMode.entries.forEach { m ->
                         DropdownMenuItem(text = { Text(m.label) }, onClick = {
-                            mode = m; lockIdx = curIdx; modeMenu = false
+                            mode = m; lockIdx = curIdx; modeMenu = false; cancelGap()
                         })
+                    }
+                }
+            }
+            if (mode == PlayMode.INTERPRET) {
+                Box {
+                    AssistChip(
+                        onClick = { gapMenu = true },
+                        label = { Text("쉬는 시간 " + gapLabel(gapSec)) },
+                        leadingIcon = { Icon(Icons.Default.Timer, null, Modifier.size(18.dp)) },
+                    )
+                    DropdownMenu(expanded = gapMenu, onDismissRequest = { gapMenu = false }) {
+                        GAP_OPTIONS.forEach { g ->
+                            DropdownMenuItem(
+                                text = { Text(if (g == 0) "자동 (문장 길이에 맞춰 4~10초)" else "${g}초") },
+                                leadingIcon = { if (g == gapSec) Icon(Icons.Default.Check, null) },
+                                onClick = {
+                                    gapSec = g; gapMenu = false
+                                    prefs.edit().putInt("gapSec", g).apply()
+                                },
+                            )
+                        }
                     }
                 }
             }
